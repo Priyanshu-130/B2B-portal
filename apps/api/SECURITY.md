@@ -1,0 +1,37 @@
+# Security Architecture, Controls, Remaining Risks & Mitigations
+
+> **Important:** No software system can be guaranteed "100% secure." This document records the security controls implemented in `apps/api` alongside the **remaining residual risks** and concrete mitigations required before and during production operation.
+
+---
+
+## 1. Implemented Security Controls
+
+| Area | Implementation |
+| :--- | :--- |
+| **Password Hashing** | BCrypt (`bcryptjs`) with configurable cost factor (`BCRYPT_ROUNDS=12`, minimum 10 enforced in production) + 12-character complexity policy + constant-time dummy hash check on unknown emails. |
+| **Token Architecture** | Short-lived HS256 JWT access tokens (`JWT_ACCESS_TTL_SECONDS=900`, strict `alg`/`iss`/`aud` verification, instant revocation via `users.token_version`). Opaque 48-byte refresh tokens stored **only as SHA-256 hashes** in PostgreSQL with **rotation** and **family-wide reuse detection**. |
+| **Secure Cookies & CSRF** | Refresh tokens delivered via `HttpOnly`, `Secure` (production), `SameSite=Strict` cookie scoped to `/api/v1/auth`. Cookie-authenticated state-changing endpoints (`/refresh`, `/logout`, `/logout-all`) require **Double-Submit CSRF token** (`X-CSRF-Token` verified via `crypto.timingSafeEqual`) + `Origin` verification. |
+| **RBAC (4 Roles)** | `SUPER_ADMIN`, `DISTRIBUTOR`, `DISTRIBUTOR_STAFF` (allowlisted delegable permissions only), `DEALER`. Deny-by-default middleware guards; public registration strictly creates `pending` `DEALER` accounts only (rejects unknown fields such as `role`). |
+| **Multi-Tenant Isolation (Backend + DB)** | 1) JWT `tid` is the sole source of tenant identity; spoofed `X-Tenant-Id` / query / body tenant IDs are rejected with `403` and audit-logged. 2) Every query runs inside `withRlsTransaction()` using non-superuser role `b2b_app_user` (`NOBYPASSRLS`) and `SET LOCAL app.current_tenant_id`. 3) **PostgreSQL `FORCE ROW LEVEL SECURITY`** is enabled on all 10 distributor tables (`products`, `dealers`, `sales_records`, `inventory_items`, `orders`, `payments`, `invoices`, `tally_uploads`, `ml_models`, `forecasts`), `invitations`, and `audit_logs`, plus dealer-level RLS on `dealers`, `orders`, `invoices`, `payments`. |
+| **Account Lockout & Rate Limiting** | Account locks for `AUTH_LOCKOUT_MINUTES` (default 15m) after `AUTH_MAX_FAILED_ATTEMPTS` (default 5) failed logins. Tiered rate limiters protect `/api/v1/auth/*` and `/api/*`. |
+| **Secure Password Reset** | Generic `200` response prevents email enumeration; single-use SHA-256 hashed 32-byte token with 30-min TTL; confirmation revokes all refresh tokens, increments `token_version`, and unlocks account. |
+| **Input Validation, SQLi, XSS, CORS, HTTPS** | Strict Zod schemas (`.strict()` prevents mass assignment), 100% parameterized SQL (`$1, $2`), string sanitization, Helmet (`CSP`, `X-Frame-Options: DENY`, `nosniff`, `HSTS`), explicit `CORS_ALLOWED_ORIGINS` allowlist, and HTTPS enforcement in production. |
+| **Immutable Audit Logging** | Append-only `audit_logs` table (`b2b_app_user` has `SELECT, INSERT` only — `UPDATE`/`DELETE` denied by PostgreSQL). Logs login failures, lockouts, token reuse, RBAC denials, cross-tenant spoof attempts, invitations, and tenant provisioning. |
+| **Secrets Management** | Strict Zod startup validation (`src/config/env.ts`) fails fast if `JWT_ACCESS_SECRET` (<32 chars), `DATABASE_URL`, or `CORS_ALLOWED_ORIGINS` are missing or contain placeholders in production. Zero hardcoded secrets in source. |
+
+---
+
+## 2. Remaining Risks & Required Production Mitigations
+
+| # | Residual Risk | Severity | Why It Exists Today | Required Production Mitigation |
+| :--- | :--- | :--- | :--- | :--- |
+| **1** | **In-Memory Rate Limiter Across Multiple Replicas** | **High** | `express-rate-limit` defaults to in-memory store per Node.js process. Behind a load balancer with `N` API pods, effective rate limits multiply by `N` and reset on restart. | Plug in `rate-limit-redis` backed by a dedicated Redis 7 cluster + enforce edge rate limiting at WAF/API Gateway (Cloudflare / AWS WAF). |
+| **2** | **Email Delivery & Reset/Invite Link Interception** | **High** | `NoopEmailDispatcher` is a stub; no production transactional email provider is wired yet. | Integrate AWS SES / Postmark over TLS with SPF, DKIM, and DMARC (`p=reject`), and ensure reset/invite links point strictly to an allowlisted HTTPS frontend domain. |
+| **3** | **No Multi-Factor Authentication (MFA/TOTP)** | **High** | `SUPER_ADMIN` and `DISTRIBUTOR` accounts currently authenticate with password only; credential stuffing or phishing could compromise a distributor tenant. | Add TOTP MFA (RFC 6238) + recovery codes, mandatory for `SUPER_ADMIN` and strongly recommended/enforceable for `DISTRIBUTOR` owners. |
+| **4** | **HS256 Symmetric JWT Key Rotation** | **Medium** | Single `JWT_ACCESS_SECRET` means rotating the signing key immediately invalidates all active 15-minute access tokens, and any service verifying tokens must hold the signing secret. | Migrate to asymmetric **EdDSA / RS256** with JWKS (`kid` header) so keys rotate seamlessly without downtime and internal services (like `ml-service`) only need the public key. |
+| **5** | **DB Connection Role Misconfiguration** | **Critical (Operational)** | If production `DATABASE_URL` connects as a PostgreSQL `SUPERUSER` or `BYPASSRLS` role AND a code path bypasses `withRlsTransaction`, RLS would not protect against a missing `WHERE` clause. | Provision the runtime `DATABASE_URL` user as `b2b_app_user` (`NOSUPERUSER NOBYPASSRLS`) directly in production; use a separate migration-only role in CI/CD. |
+| **6** | **Per-Request DB Lookup in `requireAuth`** | **Medium (Scalability)** | `requireAuth` checks `users.token_version` and `tenant_memberships.status` in PostgreSQL on each request for instant revocation. Under very high QPS, this adds DB read load. | Cache `(userId -> token_version, status)` and `(membershipId -> status)` in Redis with short TTL (30–60s) and explicit invalidation on logout/password-reset/suspension. |
+| **7** | **Audit Log Growth & Tamper Evidence** | **Medium** | While `b2b_app_user` cannot `UPDATE`/`DELETE` `audit_logs`, a compromised DB superuser or unpartitioned table could still tamper with or bloat the table. | Enable monthly PostgreSQL range partitioning on `audit_logs` and stream audit events asynchronously to immutable WORM storage (e.g., S3 Object Lock / SIEM). |
+| **8** | **File Upload & Tally XML Parser Attack Surface (Future Phase)** | **High (Upcoming)** | Currently `/tally-uploads` stores metadata only; actual XML/CSV/Excel ingestion is scheduled for Phase 4. | Enforce S3 presigned uploads with strict size/MIME limits, disable XML external entities (XXE) & entity expansion ("billion laughs") in the SAX parser, and scan uploads with ClamAV/malware scanning. |
+| **9** | **Dependency Vulnerabilities & Supply Chain** | **Medium** | `npm audit` reported transitive vulnerabilities in dev/runtime packages. | Run `npm audit --omit=dev`, Dependabot/Renovate, SBOM generation, and container image scanning (Trivy) in CI/CD before deployment. |
+| **10** | **No Automated Penetration Testing / WAF** | **Medium** | Automated unit/integration security tests cover known attack classes, not novel zero-days or DDoS. | Deploy behind a managed WAF (OWASP CRS), configure DDoS protection, and schedule periodic third-party penetration testing before onboarding production distributors. |
