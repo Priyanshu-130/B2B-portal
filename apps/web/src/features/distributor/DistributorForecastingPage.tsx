@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import {
   Bar,
   BarChart,
@@ -10,7 +10,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertTriangle, Info, PackageCheck, TrendingUp } from 'lucide-react';
+import { AlertTriangle, Info, PackageCheck, RefreshCw, TrendingUp } from 'lucide-react';
 import { api, getErrorMessage } from '../../lib/api';
 import { formatCurrency, formatNumber } from '../../lib/format';
 import { EmptyState, ErrorState, LoadingSkeleton, StatusBadge } from '../../components/ui';
@@ -61,12 +61,27 @@ interface RecommendationsResponse {
 
 export const DistributorForecastingPage: React.FC = () => {
   const [filter, setFilter] = useState<'all' | 'shortage' | 'excess'>('all');
+  const [retrainStatus, setRetrainStatus] = useState<string | null>(null);
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['distributor-inventory-recommendations'],
     queryFn: async () => {
       const res = await api.get<RecommendationsResponse>('/recommendations/inventory');
       return res.data;
+    },
+  });
+
+  const retrainMutation = useMutation({
+    mutationFn: async () => {
+      const res = await api.post('/forecasts/train');
+      return res.data;
+    },
+    onSuccess: () => {
+      setRetrainStatus('Distributor ML model retrained and forecasts refreshed.');
+      refetch();
+    },
+    onError: (err) => {
+      setRetrainStatus(getErrorMessage(err, 'Failed to trigger ML retraining.'));
     },
   });
 
@@ -89,14 +104,31 @@ export const DistributorForecastingPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-          Demand Forecasting & Procurement Recommendations
-        </h1>
-        <p className="mt-1 text-sm text-slate-600">
-          Distributor-isolated ML demand estimates separated from actionable procurement quantities
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+            Demand Forecasting & Procurement Recommendations
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            Distributor-isolated ML demand estimates separated from actionable procurement quantities
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => retrainMutation.mutate()}
+          disabled={retrainMutation.isPending}
+          className="btn-primary inline-flex items-center gap-2 text-xs"
+        >
+          <RefreshCw className={`h-4 w-4 ${retrainMutation.isPending ? 'animate-spin' : ''}`} />
+          {retrainMutation.isPending ? 'Retraining Model...' : 'Retrain Distributor ML Model'}
+        </button>
       </div>
+
+      {retrainStatus && (
+        <div className="rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs font-medium text-slate-700">
+          {retrainStatus}
+        </div>
+      )}
 
       {/* Explicit non-promissory forecast disclaimer */}
       <div

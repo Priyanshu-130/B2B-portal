@@ -1,5 +1,6 @@
 import type { Database } from '../../db/database.js';
 import type { CacheClient } from '../../infra/cache/cache.client.js';
+import { InMemoryJobQueue, type JobQueue } from '../../infra/queue/job-queue.js';
 import type {
   OpenSearchProductClient,
   ProductSearchDocument,
@@ -102,11 +103,22 @@ function escapeCsvCell(val: unknown): string {
 }
 
 export class CatalogService {
+  private readonly jobQueue: JobQueue;
+
   constructor(
     private readonly db: Database,
     private readonly cache: CacheClient,
-    private readonly searchClient: OpenSearchProductClient
-  ) {}
+    private readonly searchClient: OpenSearchProductClient,
+    jobQueue?: JobQueue
+  ) {
+    this.jobQueue = jobQueue ?? new InMemoryJobQueue();
+    this.jobQueue.registerHandler<{ actor: CatalogActor; jobId: string; lines: string[] }>(
+      'CATALOG_CSV_IMPORT',
+      async ({ actor, jobId, lines }) => {
+        await this.processBulkProductCsvJob(actor, jobId, lines);
+      }
+    );
+  }
 
   private toSearchDoc(row: Record<string, unknown>, availableStock: number): ProductSearchDocument {
     return {
@@ -392,11 +404,11 @@ export class CatalogService {
       }
     );
 
-    // Run chunked ingestion asynchronously so HTTP caller receives 202 immediately
-    setImmediate(() => {
-      this.processBulkProductCsvJob(actor, job.id, lines).catch(() => {
-        // Handled inside processBulkProductCsvJob
-      });
+    // Enqueue chunked ingestion on persistent Redis queue (or in-memory dev queue)
+    await this.jobQueue.enqueue('CATALOG_CSV_IMPORT', actor.tenantId, {
+      actor,
+      jobId: job.id,
+      lines,
     });
 
     return job;

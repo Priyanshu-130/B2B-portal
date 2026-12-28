@@ -8,6 +8,11 @@ import {
   validatePasswordStrength,
   verifyPassword,
 } from '../../security/crypto.js';
+import {
+  buildTotpUri,
+  generateTotpSecret,
+  verifyTotpCode,
+} from '../../security/totp.js';
 import { signAccessToken } from '../../security/jwt.js';
 import {
   DELEGABLE_STAFF_PERMISSIONS,
@@ -171,7 +176,7 @@ export class AuthService {
   }
 
   async login(
-    input: { email: string; password: string; tenantSlug?: string },
+    input: { email: string; password: string; tenantSlug?: string; totpCode?: string },
     meta: RequestMeta
   ) {
     const email = sanitizeEmail(input.email);
@@ -189,9 +194,12 @@ export class AuthService {
       failed_login_attempts: number;
       locked_until: string | null;
       status: string;
+      mfa_enabled: boolean;
+      mfa_secret: string | null;
     }>(
       `SELECT id, email, full_name, password_hash, is_super_admin,
-              token_version, failed_login_attempts, locked_until, status
+              token_version, failed_login_attempts, locked_until, status,
+              mfa_enabled, mfa_secret
        FROM users
        WHERE LOWER(email) = $1`,
       [email]
@@ -270,6 +278,28 @@ export class AuthService {
       }
 
       throw new AuthError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
+    }
+
+    // Enforce TOTP MFA when enabled on the account
+    if (user.mfa_enabled && user.mfa_secret) {
+      if (!input.totpCode) {
+        throw new AuthError(
+          401,
+          'MFA_REQUIRED',
+          'A 6-digit authenticator code (totpCode) is required for this account.'
+        );
+      }
+      if (!verifyTotpCode(user.mfa_secret, input.totpCode)) {
+        await this.audit.log({
+          actorUserId: user.id,
+          action: 'AUTH_MFA_FAILED',
+          entityType: 'user',
+          entityId: user.id,
+          outcome: 'FAILURE',
+          ...meta,
+        });
+        throw new AuthError(401, 'INVALID_MFA_CODE', 'Invalid authenticator code.');
+      }
     }
 
     // Resolve role & tenant context
@@ -912,5 +942,99 @@ export class AuthService {
 
       return { userId, tenantId: inv.tenant_id, role: inv.role };
     });
+  }
+
+  async setupMfa(userId: string, meta: RequestMeta) {
+    const userRes = await this.db.query<{ email: string }>(
+      'SELECT email FROM users WHERE id = $1',
+      [userId]
+    );
+    const user = userRes.rows[0];
+    if (!user) {
+      throw new AuthError(404, 'USER_NOT_FOUND', 'User not found.');
+    }
+
+    const secret = generateTotpSecret();
+    const otpauthUri = buildTotpUri({ secret, accountName: user.email });
+
+    await this.db.query(
+      'UPDATE users SET mfa_secret = $1, updated_at = NOW() WHERE id = $2',
+      [secret, userId]
+    );
+
+    await this.audit.log({
+      actorUserId: userId,
+      action: 'AUTH_MFA_SETUP_INITIATED',
+      entityType: 'user',
+      entityId: userId,
+      outcome: 'SUCCESS',
+      ...meta,
+    });
+
+    return { secret, otpauthUri };
+  }
+
+  async enableMfa(userId: string, totpCode: string, meta: RequestMeta) {
+    const res = await this.db.query<{ mfa_secret: string | null }>(
+      'SELECT mfa_secret FROM users WHERE id = $1',
+      [userId]
+    );
+    const secret = res.rows[0]?.mfa_secret;
+    if (!secret) {
+      throw new AuthError(
+        400,
+        'MFA_NOT_INITIALIZED',
+        'Call /auth/mfa/setup before enabling MFA.'
+      );
+    }
+    if (!verifyTotpCode(secret, totpCode)) {
+      throw new AuthError(400, 'INVALID_MFA_CODE', 'Invalid 6-digit authenticator code.');
+    }
+
+    await this.db.query(
+      'UPDATE users SET mfa_enabled = TRUE, mfa_enabled_at = NOW(), updated_at = NOW() WHERE id = $1',
+      [userId]
+    );
+
+    await this.audit.log({
+      actorUserId: userId,
+      action: 'AUTH_MFA_ENABLED',
+      entityType: 'user',
+      entityId: userId,
+      outcome: 'SUCCESS',
+      ...meta,
+    });
+
+    return { mfaEnabled: true };
+  }
+
+  async disableMfa(userId: string, totpCode: string, meta: RequestMeta) {
+    const res = await this.db.query<{ mfa_enabled: boolean; mfa_secret: string | null }>(
+      'SELECT mfa_enabled, mfa_secret FROM users WHERE id = $1',
+      [userId]
+    );
+    const row = res.rows[0];
+    if (!row?.mfa_enabled || !row.mfa_secret) {
+      return { mfaEnabled: false };
+    }
+    if (!verifyTotpCode(row.mfa_secret, totpCode)) {
+      throw new AuthError(400, 'INVALID_MFA_CODE', 'Invalid 6-digit authenticator code.');
+    }
+
+    await this.db.query(
+      'UPDATE users SET mfa_enabled = FALSE, mfa_secret = NULL, mfa_enabled_at = NULL, updated_at = NOW() WHERE id = $1',
+      [userId]
+    );
+
+    await this.audit.log({
+      actorUserId: userId,
+      action: 'AUTH_MFA_DISABLED',
+      entityType: 'user',
+      entityId: userId,
+      outcome: 'SUCCESS',
+      ...meta,
+    });
+
+    return { mfaEnabled: false };
   }
 }

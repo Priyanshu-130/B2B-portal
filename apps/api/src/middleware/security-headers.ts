@@ -4,6 +4,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import type { AppConfig } from '../config/env.js';
+import { RedisRateLimitStore } from '../infra/rate-limit/redis-store.js';
 
 export function requestIdMiddleware(
   req: Request,
@@ -98,6 +99,9 @@ export function createAuthRateLimiter(config: AppConfig) {
     limit: config.RATE_LIMIT_AUTH_MAX,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
+    ...(config.REDIS_URL
+      ? { store: new RedisRateLimitStore(config.REDIS_URL, 'rl:auth:') }
+      : {}),
     message: {
       error: 'RATE_LIMITED',
       message: 'Too many authentication attempts. Please try again later.',
@@ -111,6 +115,9 @@ export function createApiRateLimiter(config: AppConfig) {
     limit: config.RATE_LIMIT_API_MAX,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
+    ...(config.REDIS_URL
+      ? { store: new RedisRateLimitStore(config.REDIS_URL, 'rl:api:') }
+      : {}),
     message: {
       error: 'RATE_LIMITED',
       message: 'Too many requests. Please slow down.',

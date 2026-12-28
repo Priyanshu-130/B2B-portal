@@ -191,6 +191,7 @@ export async function runMigrations(db: Database): Promise<void> {
     '004_ordering_and_billing.sql',
     '005_tally_and_ml_pipeline.sql',
     '006_analytics_and_procurement.sql',
+    '007_mfa_and_email.sql',
   ];
   for (const file of migrationFiles) {
     const existing = await db.query<{ version: string }>(

@@ -14,13 +14,18 @@ import { AuditService } from './modules/audit/audit.service.js';
 import {
   AuthError,
   AuthService,
-  NoopEmailDispatcher,
   type EmailDispatcher,
 } from './modules/auth/auth.service.js';
+import { createEmailDispatcher } from './infra/email/email.dispatcher.js';
+import {
+  metricsMiddleware,
+  renderPrometheusMetrics,
+} from './infra/observability/metrics.js';
 import { createAuthRouter } from './modules/auth/auth.routes.js';
 import { createPlatformRouter } from './modules/platform/platform.routes.js';
 import { createTenantResourcesRouter } from './modules/resources/tenant-resources.routes.js';
 import { createCacheClient } from './infra/cache/cache.client.js';
+import { createJobQueue } from './infra/queue/job-queue.js';
 import { OpenSearchProductClient } from './infra/search/opensearch.client.js';
 import { CatalogService } from './modules/catalog/catalog.service.js';
 import { createCatalogRouter } from './modules/catalog/catalog.routes.js';
@@ -57,8 +62,9 @@ export function createApp(deps: AppDependencies) {
     app.set('trust proxy', 1);
   }
 
-  // Core security middleware
+  // Core security & observability middleware
   app.use(requestIdMiddleware);
+  app.use(metricsMiddleware);
   app.use(httpsEnforcementMiddleware(deps.config));
   app.use(createHelmetMiddleware(deps.config));
   app.use(createCorsMiddleware(deps.config));
@@ -69,27 +75,34 @@ export function createApp(deps: AppDependencies) {
 
   const audit = new AuditService(deps.db);
   const cache = createCacheClient(deps.config.REDIS_URL);
+  const jobQueue = createJobQueue(deps.config.REDIS_URL);
   const searchClient = new OpenSearchProductClient({
     url: deps.config.OPENSEARCH_URL,
     index: deps.config.OPENSEARCH_INDEX,
     username: deps.config.OPENSEARCH_USERNAME,
     password: deps.config.OPENSEARCH_PASSWORD,
   });
-  const catalogService = new CatalogService(deps.db, cache, searchClient);
+  const catalogService = new CatalogService(deps.db, cache, searchClient, jobQueue);
   const inventoryService = new InventoryService(deps.db, audit);
   const billingService = new OrderingBillingService(deps.db, audit);
-  const tallyService = new TallyImportService(deps.db, deps.config, audit);
+  const tallyService = new TallyImportService(deps.db, deps.config, audit, jobQueue);
+  jobQueue.start();
   const analyticsService = new AnalyticsRecommendationsService(deps.db);
   const authService = new AuthService(
     deps.db,
     deps.config,
     audit,
-    deps.mailer ?? new NoopEmailDispatcher()
+    deps.mailer ?? createEmailDispatcher(deps.config)
   );
 
-  // Health probe (no sensitive internals)
+  // Health & Prometheus metrics probes (no sensitive internals)
   app.get('/api/v1/health', (_req, res) => {
     res.status(200).json({ status: 'ok' });
+  });
+
+  app.get('/api/v1/metrics', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.status(200).send(renderPrometheusMetrics());
   });
 
   // Domain routers

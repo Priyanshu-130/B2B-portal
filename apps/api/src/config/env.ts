@@ -63,6 +63,12 @@ const envSchema = z.object({
   TALLY_MAX_FILE_MB: z.coerce.number().int().min(1).max(250).default(50),
   ML_SERVICE_URL: z.string().url().optional(),
   ML_INTERNAL_API_SECRET: z.string().min(16).optional(),
+
+  // Transactional Email Transport (Webhook/SES/Postmark)
+  EMAIL_WEBHOOK_URL: z.string().url().optional(),
+  EMAIL_API_KEY: z.string().min(8).optional(),
+  EMAIL_FROM: z.string().email().default('no-reply@b2b-platform.local'),
+  APP_BASE_URL: z.string().url().default('http://localhost:5173'),
 });
 
 export type AppConfig = z.infer<typeof envSchema>;

@@ -4,6 +4,7 @@ import readline from 'node:readline';
 import readXlsxFile from 'read-excel-file/node';
 import type { AppConfig } from '../../config/env.js';
 import type { Database } from '../../db/database.js';
+import { InMemoryJobQueue, type JobQueue } from '../../infra/queue/job-queue.js';
 import type { Role } from '../../security/rbac.js';
 import { sanitizeString } from '../../security/sanitize.js';
 import type { AuditService } from '../audit/audit.service.js';
@@ -181,11 +182,31 @@ async function inspectHeadersAndPreview(
 }
 
 export class TallyImportService {
+  private readonly jobQueue: JobQueue;
+
   constructor(
     private readonly db: Database,
     private readonly config: AppConfig,
-    private readonly audit: AuditService
-  ) {}
+    private readonly audit: AuditService,
+    jobQueue?: JobQueue
+  ) {
+    this.jobQueue = jobQueue ?? new InMemoryJobQueue();
+    this.jobQueue.registerHandler<{
+      actor: TallyActor;
+      uploadId: string;
+      filePath: string;
+      format: 'CSV' | 'XLSX';
+      columnMapping: TallyColumnMap;
+    }>('TALLY_FILE_IMPORT', async (payload) => {
+      await this.processTallyFileInBatches(
+        payload.actor,
+        payload.uploadId,
+        payload.filePath,
+        payload.format,
+        payload.columnMapping
+      );
+    });
+  }
 
   async registerAndInspectUpload(
     actor: TallyActor,
@@ -332,17 +353,13 @@ export class TallyImportService {
       }
     );
 
-    // Async background batch execution (does not block HTTP request thread)
-    setImmediate(() => {
-      this.processTallyFileInBatches(
-        actor,
-        upload.id,
-        upload.storage_path!,
-        upload.file_format,
-        columnMapping
-      ).catch(() => {
-        // Handled inside processTallyFileInBatches
-      });
+    // Enqueue background batch execution on persistent Redis queue (or in-memory dev queue)
+    await this.jobQueue.enqueue('TALLY_FILE_IMPORT', actor.tenantId, {
+      actor,
+      uploadId: upload.id,
+      filePath: upload.storage_path!,
+      format: upload.file_format,
+      columnMapping,
     });
 
     return { uploadId: upload.id, status: 'QUEUED' };
@@ -407,74 +424,125 @@ export class TallyImportService {
       ) => {
         if (items.length === 0) return;
 
+        // 1. Validate & normalize entire batch in memory
+        const errorRows: Array<{
+          rowNumber: number;
+          field: string;
+          rawValue: string;
+          error: string;
+        }> = [];
+        const validRows: Array<{ rowNumber: number; data: NormalizedTallyRow }> = [];
+        const seenBatchHashes = new Set<string>();
+
+        for (const item of items) {
+          processed++;
+          const normalized = validateAndNormalizeTallyRow(
+            actor.tenantId,
+            item.values,
+            mapping
+          );
+          if (!normalized.ok) {
+            failed++;
+            errorRows.push({
+              rowNumber: item.rowNumber,
+              field: normalized.field,
+              rawValue: normalized.rawValue.slice(0, 200),
+              error: normalized.error,
+            });
+            continue;
+          }
+          if (seenBatchHashes.has(normalized.data.dedupHash)) {
+            duplicates++;
+            continue;
+          }
+          seenBatchHashes.add(normalized.data.dedupHash);
+          validRows.push({ rowNumber: item.rowNumber, data: normalized.data });
+        }
+
         await this.db.withRlsTransaction(
           { tenantId: actor.tenantId, role: actor.role },
           async (tx) => {
-            for (const item of items) {
-              processed++;
-              const normalized = validateAndNormalizeTallyRow(
-                actor.tenantId,
-                item.values,
-                mapping
-              );
-
-              if (!normalized.ok) {
-                failed++;
-                await tx.query(
-                  `INSERT INTO tally_import_errors (
-                     tenant_id, tally_upload_id, row_number, field_name, raw_value, error_message
-                   ) VALUES ($1, $2, $3, $4, $5, $6)`,
-                  [
-                    actor.tenantId,
-                    uploadId,
-                    item.rowNumber,
-                    normalized.field,
-                    normalized.rawValue.slice(0, 200),
-                    normalized.error,
-                  ]
-                );
-                continue;
-              }
-
-              const r: NormalizedTallyRow = normalized.data;
-
-              // Link to existing product by SKU if present
-              const prodRes = await tx.query<{ id: string }>(
-                'SELECT id FROM products WHERE tenant_id = $1 AND LOWER(sku) = LOWER($2) LIMIT 1',
-                [actor.tenantId, r.productSku]
-              );
-              const productId = prodRes.rows[0]?.id ?? null;
-
-              // Link to existing dealer by dealer_code or business_name if present
-              let dealerId: string | null = null;
-              if (r.dealerRef) {
-                const dRes = await tx.query<{ id: string }>(
-                  `SELECT id FROM dealers
-                   WHERE tenant_id = $1
-                     AND (LOWER(dealer_code) = LOWER($2) OR LOWER(business_name) = LOWER($2))
-                   LIMIT 1`,
-                  [actor.tenantId, r.dealerRef]
-                );
-                dealerId = dRes.rows[0]?.id ?? null;
-              }
-
-              // Insert with ON CONFLICT DO NOTHING on (tenant_id, dedup_hash) to prevent duplicates!
-              const ins = await tx.query<{ id: string }>(
-                `INSERT INTO tally_sales_records (
-                   tenant_id, tally_upload_id, source_row_number, dedup_hash,
-                   product_id, product_sku, product_name, transaction_date,
-                   quantity_sold, selling_price, net_amount, region, dealer_id, dealer_ref
-                 ) VALUES (
-                   $1, $2, $3, $4,
-                   $5, $6, $7, $8,
-                   $9, $10, $11, $12, $13, $14
-                 )
-                 ON CONFLICT (tenant_id, dedup_hash) DO NOTHING
-                 RETURNING id`,
-                [
+            // 2. Bulk insert validation errors (1 SQL round-trip)
+            if (errorRows.length > 0) {
+              const errValues: unknown[] = [];
+              const errPlaceholders = errorRows.map((e, i) => {
+                const base = i * 6;
+                errValues.push(
                   actor.tenantId,
                   uploadId,
-                  item.rowNumber,
+                  e.rowNumber,
+                  e.field,
+                  e.rawValue,
+                  e.error
+                );
+                return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6})`;
+              });
+              await tx.query(
+                `INSERT INTO tally_import_errors (
+                   tenant_id, tally_upload_id, row_number, field_name, raw_value, error_message
+                 ) VALUES ${errPlaceholders.join(', ')}`,
+                errValues
+              );
+            }
+
+            if (validRows.length > 0) {
+              // 3. Set-based SKU lookup (1 SQL round-trip for entire batch)
+              const uniqueSkus = Array.from(
+                new Set(validRows.map((v) => v.data.productSku.toLowerCase()))
+              );
+              const prodMap = new Map<string, string>();
+              if (uniqueSkus.length > 0) {
+                const prodRes = await tx.query<{ id: string; sku_lower: string }>(
+                  `SELECT id, LOWER(sku) AS sku_lower
+                   FROM products
+                   WHERE tenant_id = $1 AND LOWER(sku) = ANY($2::text[])`,
+                  [actor.tenantId, uniqueSkus]
+                );
+                for (const p of prodRes.rows) {
+                  prodMap.set(p.sku_lower, p.id);
+                }
+              }
+
+              // 4. Set-based Dealer lookup (1 SQL round-trip for entire batch)
+              const uniqueDealers = Array.from(
+                new Set(
+                  validRows
+                    .map((v) => v.data.dealerRef?.toLowerCase())
+                    .filter((d): d is string => Boolean(d))
+                )
+              );
+              const dealerMap = new Map<string, string>();
+              if (uniqueDealers.length > 0) {
+                const dRes = await tx.query<{
+                  id: string;
+                  code_lower: string | null;
+                  name_lower: string | null;
+                }>(
+                  `SELECT id, LOWER(dealer_code) AS code_lower, LOWER(business_name) AS name_lower
+                   FROM dealers
+                   WHERE tenant_id = $1
+                     AND (LOWER(dealer_code) = ANY($2::text[]) OR LOWER(business_name) = ANY($2::text[]))`,
+                  [actor.tenantId, uniqueDealers]
+                );
+                for (const d of dRes.rows) {
+                  if (d.code_lower) dealerMap.set(d.code_lower, d.id);
+                  if (d.name_lower) dealerMap.set(d.name_lower, d.id);
+                }
+              }
+
+              // 5. Multi-row INSERT into tally_sales_records (1 SQL round-trip)
+              const insertValues: unknown[] = [];
+              const insertPlaceholders = validRows.map((v, i) => {
+                const r = v.data;
+                const productId = prodMap.get(r.productSku.toLowerCase()) ?? null;
+                const dealerId = r.dealerRef
+                  ? (dealerMap.get(r.dealerRef.toLowerCase()) ?? null)
+                  : null;
+                const base = i * 14;
+                insertValues.push(
+                  actor.tenantId,
+                  uploadId,
+                  v.rowNumber,
                   r.dedupHash,
                   productId,
                   r.productSku,
@@ -485,29 +553,63 @@ export class TallyImportService {
                   r.netAmount,
                   r.region,
                   dealerId,
-                  r.dealerRef,
-                ]
+                  r.dealerRef
+                );
+                return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}, $${base + 11}, $${base + 12}, $${base + 13}, $${base + 14})`;
+              });
+
+              const insRes = await tx.query<{ dedup_hash: string }>(
+                `INSERT INTO tally_sales_records (
+                   tenant_id, tally_upload_id, source_row_number, dedup_hash,
+                   product_id, product_sku, product_name, transaction_date,
+                   quantity_sold, selling_price, net_amount, region, dealer_id, dealer_ref
+                 ) VALUES ${insertPlaceholders.join(', ')}
+                 ON CONFLICT (tenant_id, dedup_hash) DO NOTHING
+                 RETURNING dedup_hash`,
+                insertValues
               );
 
-              if (ins.rows.length === 0) {
-                duplicates++;
-              } else {
-                imported++;
-                // Also sync into sales_records when both product & dealer exist so Analytics updates automatically
-                if (productId && dealerId) {
-                  await tx.query(
-                    `INSERT INTO sales_records (tenant_id, sale_date, product_id, dealer_id, units_sold, net_revenue)
-                     VALUES ($1, $2, $3, $4, $5, $6)`,
-                    [
-                      actor.tenantId,
-                      r.transactionDate,
-                      productId,
-                      dealerId,
-                      r.quantitySold,
-                      r.netAmount,
-                    ]
+              const insertedHashes = new Set(insRes.rows.map((r) => r.dedup_hash));
+              const newlyImported = insertedHashes.size;
+              const dbDuplicates = validRows.length - newlyImported;
+              imported += newlyImported;
+              duplicates += dbDuplicates;
+
+              // 6. Multi-row INSERT into sales_records for newly inserted rows with matched product & dealer
+              const salesRows = validRows
+                .filter((v) => insertedHashes.has(v.data.dedupHash))
+                .map((v) => ({
+                  r: v.data,
+                  productId: prodMap.get(v.data.productSku.toLowerCase()) ?? null,
+                  dealerId: v.data.dealerRef
+                    ? (dealerMap.get(v.data.dealerRef.toLowerCase()) ?? null)
+                    : null,
+                }))
+                .filter(
+                  (x): x is { r: NormalizedTallyRow; productId: string; dealerId: string } =>
+                    Boolean(x.productId && x.dealerId)
+                );
+
+              if (salesRows.length > 0) {
+                const salesValues: unknown[] = [];
+                const salesPlaceholders = salesRows.map((s, i) => {
+                  const base = i * 6;
+                  salesValues.push(
+                    actor.tenantId,
+                    s.r.transactionDate,
+                    s.productId,
+                    s.dealerId,
+                    s.r.quantitySold,
+                    s.r.netAmount
                   );
-                }
+                  return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6})`;
+                });
+
+                await tx.query(
+                  `INSERT INTO sales_records (tenant_id, sale_date, product_id, dealer_id, units_sold, net_revenue)
+                   VALUES ${salesPlaceholders.join(', ')}`,
+                  salesValues
+                );
               }
             }
 

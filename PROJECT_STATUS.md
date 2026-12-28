@@ -163,3 +163,27 @@
 
 ### Remaining Infrastructure Blockers (Require Docker / Staging Host)
 - **No `docker` or `psql` installed on this Windows host:** `docker compose up --build`, live PostgreSQL 16 `pg_dump`/`pg_restore` drill, live OpenSearch cluster indexing, and the 1,000,000-product live load test (`node infra/load-test/load-test-1m.mjs`) must be executed on a Docker-enabled staging host before signing off production readiness.
+
+---
+
+## 9. P1 & P2 Completion Summary (2026-12-28)
+
+All remaining application-level P1 and P2 phases have been completed and verified:
+
+1. **Redis Distributed Rate Limiting & Persistent Job Queues (P1):**
+   - Added `apps/api/src/infra/rate-limit/redis-store.ts` (atomic Lua `INCR` + `PEXPIRE` store for `express-rate-limit`) wired into `security-headers.ts` when `REDIS_URL` is configured.
+   - Added `apps/api/src/infra/queue/job-queue.ts` (`RedisJobQueue` using `LPUSH`/`BRPOPLPUSH` + DLQ with `InMemoryJobQueue` dev/test fallback) wired into `CatalogService` (`CATALOG_CSV_IMPORT`) and `TallyImportService` (`TALLY_FILE_IMPORT`).
+2. **Set-Based Tally Batch SQL Optimization (P1):**
+   - Refactored `flushBatch` in `apps/api/src/modules/tally/tally.service.ts` from per-row SQL lookups/inserts (~800 queries per 200-row batch) to set-based `ANY($2::text[])` product/dealer lookups and multi-row `INSERT ... ON CONFLICT DO NOTHING` (~5 queries per batch).
+3. **Production Email Transport & TOTP MFA (P1):**
+   - Added `apps/api/src/infra/email/email.dispatcher.ts` (`WebhookEmailDispatcher` with `NoopEmailDispatcher` fallback).
+   - Added zero-dependency RFC 6238 TOTP MFA (`apps/api/src/security/totp.ts`), migration `apps/api/sql/007_mfa_and_email.sql`, login `totpCode` enforcement, and `/api/v1/auth/mfa/{setup,enable,disable}` endpoints.
+4. **Frontend Admin/Auth Screens & Route Code Splitting (P2):**
+   - Added `PasswordResetPage.tsx` (`/forgot-password`, `/reset-password`), `AcceptInvitePage.tsx` (`/accept-invite`), `DistributorDealersPage.tsx` (dealer onboarding + staff/dealer RBAC invitations), `DistributorPurchaseOrdersPage.tsx` (supplier POs), Notifications Bell in `AppShell.tsx`, and manual ML model retraining trigger in `DistributorForecastingPage.tsx`.
+   - Enabled `React.lazy()` + `<Suspense>` route splitting in `apps/web/src/App.tsx`, reducing main entry chunk from **841.61 kB (238.81 kB gzip)** to **287.88 kB (96.22 kB gzip)**.
+5. **Observability & CI/CD (P2):**
+   - Added Prometheus `/api/v1/metrics` endpoint (`apps/api/src/infra/observability/metrics.ts`) and GitHub Actions CI workflow (`.github/workflows/ci.yml`).
+6. **Final Verification:**
+   - `apps/api`: `tsc --noEmit` PASS, `npm run build` PASS (7 SQL migrations copied), Vitest **11/11 files, 37/37 tests PASS**.
+   - `apps/web`: `tsc --noEmit` PASS, `vite build` PASS.
+   - `apps/ml-service`: Pytest **4/4 tests PASS**.

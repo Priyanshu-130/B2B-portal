@@ -1,6 +1,16 @@
 import React from 'react';
 import { Outlet } from 'react-router-dom';
-import { BarChart3, Boxes, BrainCircuit, ClipboardList, FileSpreadsheet, LayoutDashboard, Package } from 'lucide-react';
+import {
+  BarChart3,
+  Boxes,
+  BrainCircuit,
+  ClipboardList,
+  FileSpreadsheet,
+  LayoutDashboard,
+  Package,
+  Truck,
+  Users,
+} from 'lucide-react';
 import { AppShell, type NavItem } from '../../components/layout/AppShell';
 
 const distributorNav: NavItem[] = [
@@ -23,6 +33,16 @@ const distributorNav: NavItem[] = [
     label: 'Orders & Billing',
     to: '/distributor/orders',
     icon: <ClipboardList className="h-4 w-4" aria-hidden="true" />,
+  },
+  {
+    label: 'Dealers & Team',
+    to: '/distributor/dealers',
+    icon: <Users className="h-4 w-4" aria-hidden="true" />,
+  },
+  {
+    label: 'Purchase Orders',
+    to: '/distributor/purchase-orders',
+    icon: <Truck className="h-4 w-4" aria-hidden="true" />,
   },
   {
     label: 'Tally Import',

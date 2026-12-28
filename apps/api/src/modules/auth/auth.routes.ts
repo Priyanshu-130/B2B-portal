@@ -36,6 +36,13 @@ const loginSchema = z
     email: z.string().email().max(255),
     password: z.string().min(1).max(128),
     tenantSlug: z.string().min(2).max(80).optional(),
+    totpCode: z.string().regex(/^\d{6}$/).optional(),
+  })
+  .strict();
+
+const mfaCodeSchema = z
+  .object({
+    totpCode: z.string().regex(/^\d{6}$/, 'Authenticator code must be 6 digits'),
   })
   .strict();
 
@@ -277,6 +284,56 @@ export function createAuthRouter(deps: {
       try {
         const result = await deps.authService.acceptInvitation(req.body, getMeta(req));
         res.status(201).json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // TOTP MFA Setup / Enable / Disable
+  router.post(
+    '/mfa/setup',
+    requireAuth,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const result = await deps.authService.setupMfa(req.auth!.userId, getMeta(req));
+        res.status(200).json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    '/mfa/enable',
+    requireAuth,
+    validateBody(mfaCodeSchema),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const result = await deps.authService.enableMfa(
+          req.auth!.userId,
+          req.body.totpCode,
+          getMeta(req)
+        );
+        res.status(200).json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    '/mfa/disable',
+    requireAuth,
+    validateBody(mfaCodeSchema),
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const result = await deps.authService.disableMfa(
+          req.auth!.userId,
+          req.body.totpCode,
+          getMeta(req)
+        );
+        res.status(200).json(result);
       } catch (err) {
         next(err);
       }
